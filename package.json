@@ -1,0 +1,29 @@
+{
+  "name": "gamification_firebase_functions",
+  "version": "0.1.0",
+  "description": "Template TypeScript plug-and-play para gamificação (missões, conquistas, XP/nível, carteira) em Firebase Functions v2",
+  "private": true,
+  "scripts": {
+    "build": "tsc",
+    "test": "jest --verbose",
+    "lint": "tsc --noEmit",
+    "serve": "npm run build && firebase emulators:start --only functions",
+    "deploy": "npm run build && firebase deploy --only functions"
+  },
+  "engines": {
+    "node": "20"
+  },
+  "main": "lib/index.js",
+  "dependencies": {
+    "firebase-admin": "^12.7.0",
+    "firebase-functions": "^6.0.0",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "@types/jest": "^29.5.0",
+    "@types/node": "^20.0.0",
+    "jest": "^29.7.0",
+    "ts-jest": "^29.2.0",
+    "typescript": "^5.5.0"
+  }
+}
