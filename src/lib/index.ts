@@ -10,4 +10,5 @@ export * from './progression';
 export * from './mission-engine';
 export * from './achievement-engine';
 export * from './activity-mapper';
+export * from './reward-on-unlock';
 export * from './wallet-adapter';

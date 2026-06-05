@@ -16,8 +16,18 @@ describe('resolveActivity — activity → effects parity', () => {
     const { missions, achievements } = resolveActivity('openPack', gamificationConfig);
     expect(missions).toEqual([{ id: 'daily-pack', by: 1, target: 1 }]);
     expect(achievements).toEqual([
-      { id: 'pack-collector', by: 1, threshold: 50 },
-      { id: 'hundred-stickers', by: 1, threshold: 100 },
+      {
+        id: 'pack-collector',
+        by: 1,
+        threshold: 50,
+        reward: { rewardXp: 50, rewardCoins: undefined, rewardGems: undefined },
+      },
+      {
+        id: 'hundred-stickers',
+        by: 1,
+        threshold: 100,
+        reward: { rewardXp: 100, rewardCoins: undefined, rewardGems: undefined },
+      },
     ]);
   });
 
@@ -25,15 +35,41 @@ describe('resolveActivity — activity → effects parity', () => {
     const { missions, achievements } = resolveActivity('trade', gamificationConfig);
     expect(missions).toEqual([{ id: 'daily-trade', by: 1, target: 1 }]);
     expect(achievements).toEqual([
-      { id: 'first-trade', by: 1, threshold: null },
-      { id: 'hundred-stickers', by: 1, threshold: 100 },
+      {
+        id: 'first-trade',
+        by: 1,
+        threshold: null,
+        reward: { rewardXp: 25, rewardCoins: undefined, rewardGems: undefined },
+      },
+      {
+        id: 'hundred-stickers',
+        by: 1,
+        threshold: 100,
+        reward: { rewardXp: 100, rewardCoins: undefined, rewardGems: undefined },
+      },
     ]);
   });
 
   it('friendAdded → social-butterfly (threshold 10), no missions', () => {
     const { missions, achievements } = resolveActivity('friendAdded', gamificationConfig);
     expect(missions).toEqual([]);
-    expect(achievements).toEqual([{ id: 'social-butterfly', by: 1, threshold: 10 }]);
+    expect(achievements).toEqual([
+      {
+        id: 'social-butterfly',
+        by: 1,
+        threshold: 10,
+        reward: { rewardXp: 75, rewardCoins: undefined, rewardGems: undefined },
+      },
+    ]);
+  });
+
+  it('threads each achievement rewardXp from the catalog into the resolved effect', () => {
+    // Reward must come from config (not invented): ground truth per config.
+    const { achievements } = resolveActivity('openPack', gamificationConfig);
+    const packCollector = achievements.find((a) => a.id === 'pack-collector');
+    expect(packCollector?.reward.rewardXp).toBe(50);
+    const hundred = achievements.find((a) => a.id === 'hundred-stickers');
+    expect(hundred?.reward.rewardXp).toBe(100);
   });
 
   it('always uses by = 1 for every resolved effect', () => {

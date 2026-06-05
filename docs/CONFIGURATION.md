@@ -62,7 +62,25 @@ achievements: [
 |---|---|---|---|
 | `id` | `string` (não-vazio) | sim | Id estável e **único** da conquista. |
 | `threshold` | `number` (inteiro > 0) **ou** `null` | sim | `null` → 1-shot (desbloqueia na 1ª ocorrência, sem contador). Número → desbloqueia quando o contador atinge o threshold. |
-| `rewardXp` / `rewardCoins` / `rewardGems` | `number` (inteiro >= 0) | não | Recompensas no desbloqueio. |
+| `rewardXp` / `rewardCoins` / `rewardGems` | `number` (inteiro >= 0) | não | Recompensas creditadas **automaticamente no desbloqueio** (veja abaixo). Por convenção, conquistas só usam `rewardXp`. |
+
+> **Conquistas creditam no DESBLOQUEIO (auto-credit), missões no RESGATE.**
+> Diferente de missões — cujo crédito é explícito via `claimReward` — a conquista
+> credita seu `rewardXp` na carteira **no exato momento em que desbloqueia**:
+> `reportActivity` detecta a transição `unlocked: false → true` e credita **na
+> mesma transação** (saldo + audit `achievement:<id>`). O valor vem **sempre do
+> catálogo** (server-authoritative), nunca do payload.
+>
+> **Idempotência:** o flag `unlocked` é o anchor. Como `incrementCounter` faz
+> no-op uma vez desbloqueada, o crédito ocorre **exatamente uma vez** (na
+> ocorrência que cruzou o threshold, ou na 1ª para 1-shot). Chamadas seguintes de
+> `reportActivity` não re-creditam.
+>
+> **Requer `wallet.mode: 'firestore'`.** O auto-crédito escreve o saldo dentro da
+> transação. No modo `callable`, uma atividade que pode desbloquear conquista faz
+> `reportActivity` responder `unimplemented` (não dá para chamar outra Function
+> dentro de uma transação) — veja [Modo `callable`](#modo-callable-é-um-stub-explícito).
+> Atividades que só tocam missões seguem funcionando em qualquer modo.
 
 ## `activityMap`
 
@@ -158,13 +176,16 @@ levelCurve: [
 `xpToNext` — use no cliente para a barra de progresso. No degrau máximo,
 `progress = 1` e `xpToNext = 0`.
 
-> **Não há campo `xpMultiplier` neste template.** O XP creditado é exatamente o
-> `rewardXp` do catálogo, sem multiplicador global. Se você precisar de
-> multiplicador (ex: evento de XP em dobro), o ponto de extensão é o cálculo de
-> deltas: a função pura `computeRewardDeltas(reward, currencies)` em
-> `lib/wallet-adapter.ts` recebe o `RewardSpec` e produz a lista
-> `{ currency, delta }`. Aplique seu fator ali (ou no `RewardSpec` montado em
-> `claimReward`) antes de creditar — mantém o multiplicador server-authoritative.
+> **Não há campo `xpMultiplier` neste template (multiplicador default = 1, sem
+> boost).** O XP creditado é exatamente o `rewardXp` do catálogo. Se você precisar
+> de multiplicador (ex: evento de XP em dobro), há dois pontos de extensão
+> server-authoritative, ambos puros:
+> - **Missões (resgate):** o `RewardSpec` montado em `claimReward`, ou
+>   `computeRewardDeltas(reward, currencies)` em `lib/wallet-adapter.ts`.
+> - **Conquistas (desbloqueio):** `rewardsForUnlocks(...)` em
+>   `lib/reward-on-unlock.ts` já isola o fator em `applyXpMultiplier` (default 1);
+>   aplique o boost **só ao `rewardXp`** (não às moedas não-xp). Veja o `TODO(host)`
+>   no cabeçalho do arquivo.
 
 ## `wallet`
 
@@ -182,13 +203,19 @@ wallet: { mode: 'firestore', balancePath: 'wallet/balance' }
 
 ### Modo `callable` é um stub explícito
 
-No template, `wallet.mode: 'callable'` faz `claimReward` responder
-`unimplemented` e logar um erro. O motivo: uma Function de carteira é dona da
-própria transação/audit, então o crédito não cabe na transação do claim. Quem
-adota o modo `callable` deve preencher o branch marcado em
-`src/controllers/claim-reward.ts` — chamando `wallet.callableName` **após** marcar
-o resgate, tratando a compensação em caso de falha. O modo `firestore` funciona
-out-of-the-box.
+No template, `wallet.mode: 'callable'` faz qualquer caminho que precise creditar
+em transação responder `unimplemented` e logar um erro. O motivo: uma Function de
+carteira é dona da própria transação/audit, então o crédito não cabe na transação
+do template. Isso afeta:
+- `claimReward` (resgate de missão) — sempre.
+- `reportActivity` (auto-crédito de conquista) — **só** quando a atividade pode
+  desbloquear conquista; atividades que só tocam missões seguem funcionando.
+
+Quem adota o modo `callable` deve preencher o branch marcado em
+`src/controllers/claim-reward.ts` (e, para conquistas, creditar **após** o commit
+da transação de `reportActivity`, em best-effort, tratando a compensação em caso
+de falha) — chamando `wallet.callableName`. O modo `firestore` funciona
+out-of-the-box, inclusive para o auto-crédito de conquistas.
 
 ### Recompensas em moedas arbitrárias
 

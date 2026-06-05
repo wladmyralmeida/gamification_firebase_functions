@@ -17,8 +17,23 @@
 //   como o callable não tem doc de origem, usamos a chave explícita). Sem
 //   `eventId`, a chamada sempre aplica (o caller optou por não deduplicar).
 //
-// A atividade NÃO credita recompensa aqui — só avança progresso. O resgate
-// (crédito na carteira) é explícito via `claimReward`.
+// Recompensa de MISSÃO: NÃO creditada aqui — só avança progresso. O resgate da
+// missão (crédito na carteira) é explícito via `claimReward`.
+//
+// Recompensa de CONQUISTA: creditada AQUI, na MESMA transação, no momento do
+// DESBLOQUEIO (transição bloqueada → desbloqueada). A decisão de quanto/qual
+// creditar é pura (`rewardsForUnlocks`, lib/reward-on-unlock); este controller
+// só executa o crédito via `FirestoreWalletAdapter.creditInTransaction`.
+//
+//   - Idempotência: como `incrementCounter` faz no-op uma vez `unlocked`, uma
+//     conquista já desbloqueada não re-transita → nunca re-credita. Exatamente
+//     um crédito por conquista, na ocorrência que cruzou o threshold.
+//   - All-reads-before-writes: quando ALGUMA conquista pode desbloquear, o doc
+//     de saldo é lido na fase de reads (junto com missões/conquistas), antes de
+//     qualquer write — respeitando a regra da transação do Firestore.
+//   - Só `wallet.mode === 'firestore'` audo-credita em transação. O modo
+//     `callable` não pode chamar outra Function dentro de uma tx, então é
+//     rejeitado com erro claro (veja o guard abaixo).
 // ════════════════════════════════════════════════════════════════════════
 
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
@@ -31,16 +46,22 @@ import {
   resolveActivity,
   applyProgress,
   incrementCounter,
+  rewardsForUnlocks,
 } from '../lib';
 import {
   requireAuthUid,
   userDoc,
   userMissionsCollection,
   userAchievementsCollection,
+  userWalletBalanceDoc,
 } from './controller-helpers';
+import { FirestoreWalletAdapter } from './firestore-wallet-adapter';
 
 /** Subcoleção de anchors de idempotência de atividades. */
 const ACTIVITY_EVENTS_COLLECTION = 'activity_events';
+
+/** Adapter de carteira (modo firestore) para auto-creditar desbloqueios. */
+const walletAdapter = new FirestoreWalletAdapter();
 
 const inputSchema = z.object({
   type: z.string().min(1),
@@ -72,9 +93,32 @@ export const reportActivity = onCall(
       );
     }
 
+    // Esta atividade pode desbloquear conquista? (decide se há crédito e se
+    // precisamos ler o saldo na fase de reads.)
+    const mayUnlockAchievement = resolved.achievements.length > 0;
+
+    // Guard do modo callable: não dá para chamar outra Function dentro de uma
+    // transação, então o auto-crédito de conquista exige `wallet.mode
+    // 'firestore'`. Só barramos quando a atividade DE FATO pode creditar (uma
+    // atividade que só toca missões segue funcionando em qualquer modo).
+    if (mayUnlockAchievement && gamificationConfig.wallet.mode === 'callable') {
+      logger.error(
+        'reportActivity: auto-crédito de conquista exige wallet.mode "firestore"',
+        { uid, type },
+      );
+      throw new HttpsError(
+        'unimplemented',
+        'Auto-crédito de conquista ainda não suportado: requer wallet.mode "firestore".',
+      );
+    }
+
     const db = getFirestore();
     const missionsRef = userMissionsCollection(uid);
     const achievementsRef = userAchievementsCollection(uid);
+    const balanceRef = userWalletBalanceDoc(
+      uid,
+      gamificationConfig.wallet.balancePath,
+    );
     const anchorRef = eventId
       ? userDoc(uid).collection(ACTIVITY_EVENTS_COLLECTION).doc(eventId)
       : null;
@@ -85,7 +129,7 @@ export const reportActivity = onCall(
         if (anchorRef) {
           const anchor = await tx.get(anchorRef);
           if (anchor.exists) {
-            return { deduped: true, missions: [], achievements: [] };
+            return { deduped: true, missions: [], achievements: [], unlocked: [] };
           }
         }
 
@@ -97,9 +141,21 @@ export const reportActivity = onCall(
         const achievementSnaps = await Promise.all(
           resolved.achievements.map((a) => tx.get(achievementsRef.doc(a.id))),
         );
+        // O saldo é lido AGORA (junto dos demais reads) só quando alguma
+        // conquista pode desbloquear — assim, se o crédito ocorrer na fase de
+        // writes, não violamos a regra all-reads-before-writes. O crédito em si
+        // usa `FieldValue.increment` (não depende do valor lido), mas o read
+        // ancora a participação do doc de saldo nesta transação.
+        if (mayUnlockAchievement) {
+          await tx.get(balanceRef);
+        }
 
         const updatedMissions: string[] = [];
         const updatedAchievements: string[] = [];
+        // Pares before/after das conquistas processadas, alinhados por índice
+        // com `resolved.achievements`, para a decisão pura de crédito.
+        const achievementsBefore: AchievementDoc[] = [];
+        const achievementsAfter: AchievementDoc[] = [];
 
         // ── WRITES: missões ─────────────────────────────────────────────
         resolved.missions.forEach((effect, i) => {
@@ -135,7 +191,31 @@ export const reportActivity = onCall(
           );
           tx.set(ref, after, { merge: true });
           updatedAchievements.push(effect.id);
+          achievementsBefore.push(before);
+          achievementsAfter.push(after);
         });
+
+        // ── WRITES: crédito no DESBLOQUEIO de conquista ─────────────────
+        // Decisão pura: quais conquistas cruzaram locked → unlocked agora.
+        // Como `incrementCounter` faz no-op uma vez `unlocked`, isto credita
+        // EXATAMENTE uma vez por conquista (na ocorrência do desbloqueio).
+        const unlockedNow: string[] = [];
+        if (mayUnlockAchievement) {
+          const credits = rewardsForUnlocks(
+            achievementsBefore,
+            achievementsAfter,
+            resolved.achievements,
+          );
+          for (const credit of credits) {
+            walletAdapter.creditInTransaction(
+              tx,
+              uid,
+              credit.reward,
+              credit.reason,
+            );
+            unlockedNow.push(credit.achievementId);
+          }
+        }
 
         // ── Carimba o anchor para deduplicar futuras chamadas. ──────────
         if (anchorRef) {
@@ -149,6 +229,8 @@ export const reportActivity = onCall(
           deduped: false,
           missions: updatedMissions,
           achievements: updatedAchievements,
+          // Conquistas que desbloquearam AGORA e tiveram a recompensa creditada.
+          unlocked: unlockedNow,
         };
       });
 

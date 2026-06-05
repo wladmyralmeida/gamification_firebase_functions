@@ -9,8 +9,8 @@ exceto o doc de saldo da carteira, cujo path é configurável via
 |---|---|---|---|
 | `users/{uid}/missions/{missionId}` | id da missão (`MissionDef.id`) | progresso de uma missão | `ensureMissions`, `reportActivity`, `claimReward`, `dailyMissionRotation`, `onUserCreated` |
 | `users/{uid}/achievements/{achievementId}` | id da conquista | progresso/desbloqueio de uma conquista | `reportActivity` |
-| `users/{uid}/<wallet.balancePath>` | (path configurável) | saldo da carteira por moeda | `claimReward` (e qualquer crédito avulso) |
-| `users/{uid}/wallet_transactions/{txId}` | auto-id | audit log de cada crédito/débito | `claimReward` (e qualquer crédito avulso) |
+| `users/{uid}/<wallet.balancePath>` | (path configurável) | saldo da carteira por moeda | `claimReward`, `reportActivity` (crédito de conquista no desbloqueio), qualquer crédito avulso |
+| `users/{uid}/wallet_transactions/{txId}` | auto-id | audit log de cada crédito/débito | `claimReward`, `reportActivity` (crédito de conquista no desbloqueio), qualquer crédito avulso |
 | `users/{uid}/activity_events/{eventId}` | `eventId` do cliente | anchor de idempotência de atividade | `reportActivity` (só quando `eventId` é passado) |
 
 Os tipos canônicos estão em `src/types/index.ts`. Campos de timestamp são
@@ -51,6 +51,20 @@ Regra de desbloqueio (`incrementCounter` em `lib/achievement-engine.ts`):
 - `threshold === null` → desbloqueia na 1ª ocorrência (sem mexer no counter).
 - `threshold` número → `counter += 1`; desbloqueia quando `counter >= threshold`.
 
+**Crédito no desbloqueio (auto-credit):** diferente de missões, a conquista
+credita seu `rewardXp` na carteira **no momento do desbloqueio** — `reportActivity`
+detecta a transição `unlocked: false → true` e credita **na mesma transação**
+(saldo + entrada de audit). Como `incrementCounter` faz no-op uma vez `unlocked`,
+o crédito ocorre **exatamente uma vez** (na ocorrência que cruzou o threshold, ou
+na 1ª para 1-shot); chamadas seguintes não re-creditam. A decisão de quanto/qual
+creditar é pura (`rewardsForUnlocks` em `lib/reward-on-unlock.ts`).
+
+> **Só `wallet.mode: 'firestore'`.** O auto-crédito exige escrever o saldo dentro
+> da transação. No modo `callable`, `reportActivity` para uma atividade que pode
+> desbloquear conquista responde `unimplemented` (não dá para chamar outra
+> Function dentro de uma transação). O reason do audit segue o formato
+> `achievement:<id>` (veja `wallet_transactions` abaixo).
+
 ## `users/{uid}/<wallet.balancePath>` — `WalletBalanceDoc`
 
 Saldo da carteira por usuário. Path configurável (default `wallet/balance` →
@@ -79,11 +93,12 @@ auto-gerado.
 |---|---|---|
 | `currency` | `string` | Moeda afetada. |
 | `delta` | `number` | Variação aplicada (positiva = crédito, negativa = débito). |
-| `reason` | `string` | Motivo legível. Ex: `'mission:daily-pack'`. |
+| `reason` | `string` | Motivo legível. Formato por origem: `mission:<id>` (resgate de missão via `claimReward`) ou `achievement:<id>` (desbloqueio de conquista via `reportActivity`). Ex: `'mission:daily-pack'`, `'achievement:first-trade'`. |
 | `at` | timestamp | Server timestamp da transação. |
 
-Um claim que credita XP **e** coins gera **duas** entradas (uma por moeda),
-ambas com o mesmo `reason`, dentro da mesma transação do claim.
+Um crédito que afeta XP **e** coins gera **duas** entradas (uma por moeda),
+ambas com o mesmo `reason`, dentro da mesma transação. Conquistas só dão `xp`
+por convenção → uma entrada `achievement:<id>` por desbloqueio.
 
 ## `users/{uid}/activity_events/{eventId}` — anchor de idempotência
 
